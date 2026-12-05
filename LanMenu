@@ -1,0 +1,1543 @@
+local __ok, __err = xpcall(function()
+if getgenv().LanMenuCleanup then pcall(getgenv().LanMenuCleanup) end
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UIS = game:GetService("UserInputService")
+local VirtualUser = game:GetService("VirtualUser")
+local lp = Players.LocalPlayer
+
+local okSig, preSim = pcall(function() return RunService.PreSimulation end)
+local stepSignal = (okSig and preSim) or RunService.Stepped
+
+local hubConns, features = {}, {}
+local tpPending = false
+local function flying() return getgenv().LanMenuFlying end
+local ALLOW_TOOLS = {"tapete", "carpet", "rug", "fly", "skate", "mola", "spring"} -- nomes liberados, em minúsculo
+local function flightFlag(char)
+    for k, v in pairs(char:GetAttributes()) do
+        if v == true and k:sub(1, 6) == "Flight" then return true end
+    end
+    return false
+end
+local function allowedTool(char)
+    if flightFlag(char) then return true end
+    if lp:GetAttribute("MagicCarpetEquipped") == true then return true end
+    for _, t in ipairs(char:GetChildren()) do
+        if t:IsA("Tool") then
+            local n = t.Name:lower()
+            for _, a in ipairs(ALLOW_TOOLS) do
+                if n:find(a, 1, true) then return true end
+            end
+        end
+    end
+    return false
+end
+local function busy(char, hum)
+    return hum.SeatPart ~= nil or allowedTool(char) -- Sit sem assento = golpe de luva, nao conta
+end
+local function keep(c) table.insert(hubConns, c) return c end
+
+-- liga fn em todos os pontos do frame: antes/depois da fisica, antes das animacoes,
+-- antes de desenhar e nas prioridades First/Last do render. reacao no frame mais cedo possivel.
+local function hookFrame(add, fn, tag)
+    add(stepSignal:Connect(fn))          -- antes da fisica
+    add(RunService.Heartbeat:Connect(fn)) -- depois da fisica
+    for _, name in ipairs({"PreAnimation", "PostSimulation"}) do
+        local ok, sig = pcall(function() return RunService[name] end)
+        if ok and sig then add(sig:Connect(fn)) end
+    end
+    local id = "Lan" .. tag .. tostring(math.random(1, 1000000))
+    local ok = pcall(function() RunService:BindToRenderStep(id, Enum.RenderPriority.First.Value, fn) end)
+    if ok then -- antes da camera e de desenhar
+        add({ Disconnect = function() pcall(function() RunService:UnbindFromRenderStep(id) end) end })
+    else
+        add(RunService.RenderStepped:Connect(fn))
+    end
+end
+
+-- ================= Funções =================
+local FORCES = {
+    BodyVelocity=true, BodyPosition=true, BodyAngularVelocity=true, BodyForce=true,
+    BodyThrust=true, VectorForce=true, LinearVelocity=true, AngularVelocity=true,
+    AlignPosition=true, AlignOrientation=true, Torque=true,
+}
+
+local controlsObj
+local function enableControls()
+    if not controlsObj then
+        pcall(function()
+            local ps = lp:FindFirstChild("PlayerScripts")
+            local m = ps and ps:FindFirstChild("PlayerModule")
+            if m then controlsObj = require(m):GetControls() end
+        end)
+    end
+    -- só religa se os controles estiverem mesmo desligados (evita chamar todo frame)
+    if controlsObj and controlsObj.controlsEnabled ~= true then
+        pcall(function() controlsObj:Enable() end)
+    end
+end
+local function destroyLater(i)
+    task.defer(function() pcall(function() i:Destroy() end) end)
+end
+
+-- habilidades do jogo que se movem rápido (dash, boost, sprint, skill): não são empurrão
+local BOOST_WORDS = {"dash", "boost", "sprint", "skill"}
+local function boostFlag(char)
+    for k, v in pairs(char:GetAttributes()) do
+        if v == true and not k:lower():find("werewolf", 1, true) then
+            local n = k:lower()
+            for _, w in ipairs(BOOST_WORDS) do
+                if n:find(w, 1, true) then return true end
+            end
+        end
+    end
+    return false
+end
+
+-- Anti Hyper Gun
+local hyper = { name = "Anti Hyper Gun", on = true, conns = {} }
+local HYPER_WORDS = {"freeze", "frozen", "stun", "hyper", "slow", "immobil", "paralyz", "mutemovement", "iscarried"}
+function hyper.attach(char, hum, root, add)
+    local function dl(t) local f = getgenv().LanDiagLog if f then f(t) end end
+    local jumpProps = {"JumpPower", "JumpHeight"}
+    local MIN_SPEED, MIN_JUMP = 2, 0.5
+    local lastSpeed = hum.WalkSpeed > MIN_SPEED and hum.WalkSpeed or 16
+    local lastJump = {
+        JumpPower = hum.JumpPower > MIN_SPEED and hum.JumpPower or 50,
+        JumpHeight = hum.JumpHeight > MIN_JUMP and hum.JumpHeight or 7.2,
+    }
+    local function skip() return hum.Health <= 0 or flying() end
+
+    -- ancoragem: pega por evento e tambem todo frame antes da fisica
+    local function unanchor(p)
+        if p.Anchored and not skip() then
+            p.Anchored = false
+            dl("anti hyper: desancorou " .. p.Name)
+        end
+    end
+    local function watchPart(p)
+        if not p:IsA("BasePart") then return end
+        add(p:GetPropertyChangedSignal("Anchored"):Connect(function() unanchor(p) end))
+        unanchor(p)
+    end
+    for _, d in ipairs(char:GetDescendants()) do watchPart(d) end
+    add(char.DescendantAdded:Connect(watchPart))
+
+    -- velocidade e pulo: restaura qualquer valor "morto", nao so zero
+    local function fixSpeed()
+        if skip() then return end
+        local ws = hum.WalkSpeed
+        if ws > MIN_SPEED then lastSpeed = ws
+        elseif ws ~= lastSpeed then
+            hum.WalkSpeed = lastSpeed
+            dl("anti hyper: WalkSpeed " .. tostring(ws) .. " -> " .. tostring(lastSpeed))
+        end
+    end
+    local function fixJump(prop)
+        if skip() then return end
+        local v = hum[prop]
+        local min = prop == "JumpPower" and MIN_SPEED or MIN_JUMP
+        if v > min then lastJump[prop] = v
+        elseif v ~= lastJump[prop] and hum.UseJumpPower == (prop == "JumpPower") then
+            hum[prop] = lastJump[prop]
+            dl("anti hyper: " .. prop .. " " .. tostring(v) .. " -> " .. tostring(lastJump[prop]))
+        end
+    end
+    add(hum:GetPropertyChangedSignal("WalkSpeed"):Connect(fixSpeed))
+    for _, prop in ipairs(jumpProps) do
+        add(hum:GetPropertyChangedSignal(prop):Connect(function() fixJump(prop) end))
+    end
+    add(hum:GetPropertyChangedSignal("UseJumpPower"):Connect(function()
+        for _, prop in ipairs(jumpProps) do fixJump(prop) end
+    end))
+
+    -- atributos/values de freeze (mesmo esquema do anti ragdoll)
+    local function isHyperName(n)
+        n = n:lower()
+        for _, w in ipairs(HYPER_WORDS) do
+            if n:find(w, 1, true) then return true end
+        end
+        return false
+    end
+    local function clearAttr(inst, n)
+        if not isHyperName(n) then return end
+        local v = inst:GetAttribute(n)
+        if v == true then inst:SetAttribute(n, false)
+        elseif type(v) == "number" and v > 0 then inst:SetAttribute(n, 0)
+        else return end
+        dl("anti hyper: zerou " .. n)
+    end
+    for _, o in ipairs({char, hum, lp}) do
+        for n in pairs(o:GetAttributes()) do clearAttr(o, n) end
+        add(o.AttributeChanged:Connect(function(n) clearAttr(o, n) end))
+    end
+
+    -- todo frame: ancora, velocidade, pulo, rotacao, animacao congelada, controles
+    local function tick()
+        if hum.Health <= 0 or not root.Parent then return end
+        if not skip() then
+            unanchor(root)
+            fixSpeed()
+            for _, prop in ipairs(jumpProps) do fixJump(prop) end
+            if not hum.AutoRotate then hum.AutoRotate = true end
+        end
+        local animator = hum:FindFirstChildOfClass("Animator")
+        if animator then
+            for _, t in ipairs(animator:GetPlayingAnimationTracks()) do
+                if t.Speed == 0 then t:AdjustSpeed(1) end
+            end
+        end
+        enableControls()
+    end
+    hookFrame(add, tick, "Hy")
+    enableControls()
+end
+
+-- Anti-AFK
+local afk = { name = "Anti-AFK", on = true, conns = {} }
+function afk.attach(_, _, _, add)
+    add(lp.Idled:Connect(function()
+        VirtualUser:CaptureController()
+        VirtualUser:ClickButton2(Vector2.new())
+    end))
+end
+
+-- Anti Ragdoll
+local rag = { name = "Anti Ragdoll", on = true, conns = {} }
+local RAG_STATES = {
+    Enum.HumanoidStateType.Ragdoll, Enum.HumanoidStateType.FallingDown,
+    Enum.HumanoidStateType.Physics, Enum.HumanoidStateType.PlatformStanding,
+}
+local function isRagState(s)
+    for _, b in ipairs(RAG_STATES) do
+        if b == s then return true end
+    end
+    return false
+end
+function rag.attach(char, hum, root, add)
+    local function skip() return hum.Health <= 0 or flying() or busy(char, hum) end
+    local lastSkip
+    add(RunService.Heartbeat:Connect(function()
+        local sk = skip() and true or false
+        if sk ~= lastSkip then
+            lastSkip = sk
+            local dl0 = getgenv().LanDiagLog
+            if dl0 then dl0(sk and "anti ragdoll PAUSADO (busy/voando)" or "anti ragdoll ATIVO") end
+        end
+    end))
+    for _, s in ipairs(RAG_STATES) do pcall(function() hum:SetStateEnabled(s, false) end) end
+
+    -- o ragdoll desse jogo vem por atributo (char.RagdollApplied, player.Ragdoll) e um script
+    -- local forca o estado Physics em loop. zera o atributo so no seu client: o script solta na hora.
+    local ragUntil = 0
+    local recover -- definido abaixo; calm chama na hora
+    local function calm(inst, name)
+        if not name:lower():find("ragdoll", 1, true) then return end
+        local v = inst:GetAttribute(name)
+        if v == true then
+            ragUntil = os.clock() + 3.5
+            inst:SetAttribute(name, false)
+        elseif type(v) == "number" and v > 0 then
+            ragUntil = os.clock() + 3.5
+            inst:SetAttribute(name, 0)
+        else
+            return
+        end
+        local dl = getgenv().LanDiagLog
+        if dl then dl("anti ragdoll: zerou " .. name) end
+        if recover then recover() end
+    end
+    local function watchAttrs(inst)
+        for n in pairs(inst:GetAttributes()) do calm(inst, n) end
+        add(inst.AttributeChanged:Connect(function(n) calm(inst, n) end))
+    end
+    watchAttrs(char) watchAttrs(hum) watchAttrs(lp)
+
+    -- player.Ragdoll tambem pode ser um Value filho (NumberValue/IntValue/BoolValue)
+    local function watchValue(v)
+        if not (v:IsA("ValueBase") and v.Name:lower():find("ragdoll", 1, true)) then return end
+        local function zero()
+            local val = v.Value
+            if val == true then
+                ragUntil = os.clock() + 3.5
+                v.Value = false
+            elseif type(val) == "number" and val > 0 then
+                ragUntil = os.clock() + 3.5
+                v.Value = 0
+            else
+                return
+            end
+            local dl = getgenv().LanDiagLog
+            if dl then dl("anti ragdoll: zerou value " .. v.Name) end
+            if recover then recover() end
+        end
+        zero()
+        add(v.Changed:Connect(zero))
+    end
+    for _, o in ipairs({lp, char, hum}) do
+        for _, c in ipairs(o:GetChildren()) do watchValue(c) end
+        add(o.ChildAdded:Connect(watchValue))
+    end
+
+    -- o jogo zera o pulo e a rotacao durante o ragdoll: devolve
+    local jumpProp = hum.UseJumpPower and "JumpPower" or "JumpHeight"
+    local savedJump = hum[jumpProp]
+    local function ragActive()
+        return os.clock() < ragUntil or char:GetAttribute("RagdollApplied") == true
+    end
+    add(hum:GetPropertyChangedSignal(jumpProp):Connect(function()
+        local j = hum[jumpProp]
+        if j > 0 then savedJump = j
+        elseif savedJump > 0 and ragActive() then hum[jumpProp] = savedJump end
+    end))
+    add(hum:GetPropertyChangedSignal("AutoRotate"):Connect(function()
+        if not hum.AutoRotate and ragActive() then hum.AutoRotate = true end
+    end))
+
+    local sitSince
+    -- golpe de luva: Sit/Seated sem assento de verdade -> levanta
+    local function unseatNow()
+        if skip() then return end
+        if hum.SeatPart == nil and (hum.Sit or hum:GetState() == Enum.HumanoidStateType.Seated) then
+            sitSince = nil
+            hum.Sit = false
+            hum:ChangeState(Enum.HumanoidStateType.GettingUp)
+            local dl = getgenv().LanDiagLog
+            if dl then dl("anti ragdoll: levantou (Sit sem assento)") end
+        end
+    end
+    recover = function()
+        if skip() then return end
+        if savedJump > 0 and hum[jumpProp] == 0 and ragActive() then hum[jumpProp] = savedJump end
+        for _, st in ipairs(RAG_STATES) do
+            if hum:GetStateEnabled(st) then pcall(function() hum:SetStateEnabled(st, false) end) end
+        end
+        if hum.SeatPart == nil and (hum.Sit or hum:GetState() == Enum.HumanoidStateType.Seated) then
+            sitSince = sitSince or os.clock()
+            unseatNow()
+        else
+            sitSince = nil
+        end
+        if hum.PlatformStand then hum.PlatformStand = false end
+        if isRagState(hum:GetState()) then hum:ChangeState(Enum.HumanoidStateType.GettingUp) end
+    end
+    -- reacao por evento: nao espera o proximo frame
+    add(hum:GetPropertyChangedSignal("Sit"):Connect(function()
+        if hum.Sit then unseatNow() end
+    end))
+    add(hum.StateChanged:Connect(function(_, new)
+        if new == Enum.HumanoidStateType.Seated then unseatNow() end
+        if isRagState(new) then
+            ragUntil = os.clock() + 3.5
+            local dl = getgenv().LanDiagLog
+            if dl then dl("anti ragdoll agiu: " .. tostring(new)) end
+            recover()
+            task.defer(recover)
+        end
+    end))
+    add(hum:GetPropertyChangedSignal("PlatformStand"):Connect(recover))
+    hookFrame(add, recover, "Rg")
+
+    -- ragdoll por juntas: religa Motor6D e remove BallSocket de ragdoll
+    local function watch(i)
+        if i:IsA("Motor6D") then
+            if not i.Enabled and not skip() then i.Enabled = true end
+            add(i:GetPropertyChangedSignal("Enabled"):Connect(function()
+                if not i.Enabled and not skip() then i.Enabled = true end
+            end))
+        elseif i:IsA("BallSocketConstraint") and not skip() then
+            pcall(function() i:Destroy() end)
+        elseif i:IsA("WeldConstraint") and not skip() and i.Parent
+            and i.Parent.Name:lower():find("ragdollcollider", 1, true) then
+            pcall(function() i:Destroy() end)
+        end
+    end
+    for _, d in ipairs(char:GetDescendants()) do watch(d) end
+    add(char.DescendantAdded:Connect(watch))
+end
+function rag.detach(hum)
+    if not hum then return end
+    for _, s in ipairs(RAG_STATES) do pcall(function() hum:SetStateEnabled(s, true) end) end
+end
+
+-- Anti Knockback
+local knock = { name = "Anti Knockback", on = true, conns = {} }
+local PUSH_ITEMS = {"luva", "glove", "gauntlet", "steampunk", "punho", "abobora", "pumpkin", "canhao", "cannon", "bazuca", "bazooka", "launcher", "gun"}
+local PUSH_FORCE_NAMES = {"knock", "push", "launch", "fling", "throw", "impulse"}
+function knock.attach(char, hum, root, add)
+    local useUntil = 0
+    local function markUse() useUntil = os.clock() + 0.8 end
+
+    local safeCF, lastPos, lastV = root.CFrame, root.Position, root.AssemblyLinearVelocity
+    local returnTo, returnUntil = nil, 0 -- lugar de antes do golpe, para voltar quando a fisica for sua
+    local function armReturn()
+        if not returnTo then returnTo = safeCF end
+        returnUntil = os.clock() + 6
+    end
+    local snapTo
+    local function owns()
+        if isnetworkowner then
+            local ok, o = pcall(isnetworkowner, root)
+            return ok and o
+        end
+        return true
+    end
+
+    -- item seu em uso: so Activated/Equipped/Unequipped (toque no joystick nao conta)
+    local hooked = {}
+    local function hookTool(t)
+        if not t:IsA("Tool") or hooked[t] then return end
+        hooked[t] = true
+        add(t.Activated:Connect(markUse))
+        add(t.Equipped:Connect(markUse))
+        add(t.Unequipped:Connect(markUse))
+    end
+    for _, t in ipairs(char:GetChildren()) do hookTool(t) end
+    add(char.ChildAdded:Connect(hookTool))
+    local bp = lp:FindFirstChildOfClass("Backpack")
+    if bp then
+        for _, t in ipairs(bp:GetChildren()) do hookTool(t) end
+        add(bp.ChildAdded:Connect(hookTool))
+    end
+
+    -- forcas colocadas no seu personagem: remove na hora (exceto durante seu uso)
+    local function purge(i)
+        if not FORCES[i.ClassName] then return end
+        local n = i.Name:lower()
+        local named = false
+        for _, w in ipairs(PUSH_FORCE_NAMES) do
+            if n:find(w, 1, true) then named = true break end
+        end
+        if named and os.clock() >= useUntil and not flying() then
+            -- golpe chegando: tira a forca e volta pro lugar no mesmo instante, antes da fisica
+            armReturn()
+            if snapTo then snapTo(safeCF) end
+            pcall(function() i:Destroy() end)
+            return
+        end
+        if not flying() and not (busy(char, hum) or os.clock() < useUntil) then
+            pcall(function() i:Destroy() end) -- na hora, antes da proxima fisica
+            return
+        end
+        task.defer(function()
+            if not i.Parent or flying() then return end
+            if named or not (busy(char, hum) or os.clock() < useUntil) then
+                pcall(function() i:Destroy() end)
+            end
+        end)
+    end
+    for _, d in ipairs(char:GetDescendants()) do purge(d) end
+    add(char.DescendantAdded:Connect(purge))
+
+    -- alerta: jogador perto com item de empurrar deixa a deteccao mais sensivel
+    local threat, nextScan = false, 0
+    local function scanThreat(now)
+        if now < nextScan then return threat end
+        nextScan = now + 0.04
+        threat = false
+        for _, p in ipairs(Players:GetPlayers()) do
+            local c = p ~= lp and p.Character
+            local r = c and c:FindFirstChild("HumanoidRootPart")
+            if r and (r.Position - root.Position).Magnitude < 60 then
+                for _, t in ipairs(c:GetChildren()) do
+                    if t:IsA("Tool") then
+                        local n = t.Name:lower()
+                        for _, w in ipairs(PUSH_ITEMS) do
+                            if n:find(w, 1, true) then threat = true break end
+                        end
+                    end
+                    if threat then break end
+                end
+            end
+            if threat then break end
+        end
+        return threat
+    end
+
+    local lastT, lastH = os.clock(), 0
+    local streakStart, lastPush, coolUntil, lastDL = 0, 0, 0, 0
+    local function accept()
+        safeCF, lastPos, lastV = root.CFrame, root.Position, root.AssemblyLinearVelocity
+        lastH = Vector3.new(lastV.X, 0, lastV.Z).Magnitude
+    end
+    local inSnap, inMain = false, false
+    snapTo = function(cf)
+        inSnap = true
+        root.AssemblyLinearVelocity = Vector3.zero
+        root.AssemblyAngularVelocity = Vector3.zero
+        root.CFrame = cf
+        lastPos = cf.Position
+        lastV = Vector3.zero
+        lastH = 0
+        inSnap = false
+    end
+    local function dlog(msg)
+        local dl = getgenv().LanDiagLog
+        if dl then dl(msg) end
+    end
+
+    -- reacao rapida: salto de velocidade pego na hora (evento) e depois da fisica (Heartbeat)
+    local function velCheck()
+        local now = os.clock()
+        if now < coolUntil or now < useUntil or hum.Health <= 0 or not root.Parent then return end
+        local why = (flying() and "voando") or (busy(char, hum) and "busy") or (tpPending and "tp")
+            or (boostFlag(char) and "boostFlag") or (char:GetAttribute("IsCarried") == true and "IsCarried") or nil
+        if why then
+            local sv = root.AssemblyLinearVelocity
+            local sh = Vector3.new(sv.X, 0, sv.Z).Magnitude
+            if sh - lastH > hum.WalkSpeed * 0.9 + 6 and now - lastDL > 0.3 then
+                lastDL = now
+                dlog("anti knockback IGNOROU golpe (" .. why .. ")")
+            end
+            return
+        end
+        local v = root.AssemblyLinearVelocity
+        local horiz = Vector3.new(v.X, 0, v.Z).Magnitude
+        if horiz - lastH > hum.WalkSpeed * 0.9 + (threat and 2 or 6) then
+            if now - lastPush > 0.25 then
+                streakStart = now
+                armReturn()
+            end
+            lastPush = now
+            if now - lastDL > 0.3 then
+                lastDL = now
+                dlog(string.format("anti knockback (rapido): horiz %.0f -> %.0f", lastH, horiz))
+            end
+            snapTo(safeCF)
+        end
+    end
+    add(root:GetPropertyChangedSignal("AssemblyLinearVelocity"):Connect(velCheck))
+    hookFrame(add, velCheck, "Kv")
+
+    local skipWhy
+    local function mainCheck()
+        if hum.Health <= 0 or not root.Parent then return end
+        local now = os.clock()
+        local dt = math.clamp(now - lastT, 1 / 240, 0.25)
+        lastT = now
+
+        local why = (flying() and "voando") or (busy(char, hum) and (hum.SeatPart and "sentado" or "item/flight liberado"))
+            or (tpPending and "tp") or (boostFlag(char) and "boostFlag") or (char:GetAttribute("IsCarried") == true and "IsCarried")
+            or (now < useUntil and "uso de item") or nil
+        if why ~= skipWhy then
+            skipWhy = why
+            dlog(why and ("anti knockback PAUSADO: " .. why) or "anti knockback ATIVO")
+        end
+        if why then
+            tpPending = false
+            returnTo = nil
+            accept()
+            return
+        end
+
+        local alert = scanThreat(now)
+        local mine = owns()
+        local v = root.AssemblyLinearVelocity
+        local d = root.Position - lastPos
+        local flat = Vector3.new(d.X, 0, d.Z).Magnitude
+        local horiz = Vector3.new(v.X, 0, v.Z).Magnitude
+        local ws = hum.WalkSpeed
+        local jumpPow = hum.UseJumpPower and hum.JumpPower or math.sqrt(2 * workspace.Gravity * hum.JumpHeight)
+
+        -- salto de velocidade num frame (golpe) ou velocidade alta sem estar freando
+        local prevH = lastH
+        local dH = horiz - prevH
+        lastH = horiz
+        local fastFlat = dH > ws * 0.9 + (alert and 2 or 6) or (horiz > ws + (alert and 6 or 12) and dH > -2)
+        local fastUp = v.Y > jumpPow * (alert and 1.15 or 1.3) + (alert and 6 or 10)
+            and hum:GetState() ~= Enum.HumanoidStateType.Jumping -- pulo seu nao conta
+        -- so pega teleporte de posicao: folga larga pra correr rapido, pular e cair
+        local top = math.max(ws, horiz, prevH)
+        local displaced = flat > (top + 10) * math.max(dt, 1 / 30) + 2
+        local spike = false -- pico de aceleracao dava alarme falso ao pular e pousar
+        lastV = v
+
+        if d.Magnitude > 25 then
+            if returnTo then lastPos = root.Position return end -- salto de replicacao no meio do golpe
+            if fastFlat or fastUp then
+                root.AssemblyLinearVelocity = Vector3.zero
+                root.AssemblyAngularVelocity = Vector3.zero
+            end
+            accept() -- teleporte (portal, respawn, seu TP)
+            return
+        end
+
+        if (fastFlat or fastUp or displaced or spike) and now >= coolUntil then
+            if now - lastPush > 0.25 then
+                streakStart = now
+                armReturn()
+            end
+            lastPush = now
+            if now - streakStart > 2.5 then -- briga longa demais (esteira, plataforma): solta 1s
+                coolUntil = now + 1
+                returnTo = nil
+                accept()
+                return
+            end
+            if now - lastDL > 0.3 then
+                lastDL = now
+                dlog(string.format("anti knockback agiu: flat=%s up=%s desloc=%s spike=%s horiz=%.0f fisica_sua=%s",
+                    tostring(fastFlat), tostring(fastUp), tostring(displaced), tostring(spike), horiz, tostring(mine)))
+            end
+            snapTo(safeCF)
+        elseif returnTo then
+            if now > returnUntil then
+                returnTo = nil
+                accept()
+            elseif mine then
+                -- golpe acabou e a fisica voltou pra voce: volta pro lugar de antes
+                if (root.Position - returnTo.Position).Magnitude > 2 then
+                    dlog(string.format("anti knockback: voltou %.0f studs pro lugar", (root.Position - returnTo.Position).Magnitude))
+                    snapTo(returnTo)
+                end
+                returnTo = nil
+                accept()
+            else
+                lastPos = root.Position -- segura o lugar de antes (nao atualiza safeCF)
+            end
+        else
+            accept()
+        end
+    end
+    local function runMain()
+        if inSnap or inMain then return end
+        inMain = true
+        pcall(mainCheck)
+        inMain = false
+    end
+    hookFrame(add, runMain, "Km")
+    add(root:GetPropertyChangedSignal("CFrame"):Connect(runMain)) -- teleporte/empurrao de posicao na hora
+
+    -- depois da fisica: se a forca bateu de novo no mesmo frame, volta antes de desenhar
+    local function postPhysics()
+        local now = os.clock()
+        if now - lastPush < 0.3 and now >= coolUntil and root.Parent and hum.Health > 0
+            and (root.Position - safeCF.Position).Magnitude > 1 then
+            snapTo(safeCF)
+        end
+    end
+    hookFrame(add, postPhysics, "Kp")
+end
+
+features = { hyper, afk, knock, rag }
+
+-- ================= Controle das funções =================
+local function stopConns(f)
+    for _, c in ipairs(f.conns) do pcall(function() c:Disconnect() end) end
+    f.conns = {}
+end
+
+local function attachCurrent(f)
+    task.spawn(function()
+        local char = lp.Character
+        if not char then return end
+        local hum = char:WaitForChild("Humanoid", 5)
+        local root = char:WaitForChild("HumanoidRootPart", 5)
+        if not (hum and root) or not f.on or lp.Character ~= char then return end
+        stopConns(f)
+        f.hum, f.root, f.char = hum, root, char
+        f.attach(char, hum, root, function(c) table.insert(f.conns, c) end)
+    end)
+end
+
+local function setFeature(f, v)
+    f.on = v
+    stopConns(f)
+    if f.detach then pcall(f.detach, f.hum) end
+    if v then attachCurrent(f) end
+end
+
+keep(lp.CharacterAdded:Connect(function()
+    for _, f in ipairs(features) do
+        stopConns(f)
+        if f.on then attachCurrent(f) end
+    end
+end))
+for _, f in ipairs(features) do
+    if f.on then attachCurrent(f) end
+end
+
+-- lobisomem/morph: o jogo pode trocar Humanoid ou HumanoidRootPart sem CharacterAdded.
+-- se o corpo mudou, religa tudo no corpo novo.
+do
+    local acc = 0
+    keep(RunService.Heartbeat:Connect(function(dt)
+        acc += dt
+        if acc < 0.5 then return end
+        acc = 0
+        local char = lp.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        if not (hum and root) then return end
+        for _, f in ipairs(features) do
+            if f.on and f.hum and (f.hum ~= hum or f.root ~= root or f.char ~= char) then
+                local dl = getgenv().LanDiagLog
+                if dl then dl("corpo trocado: religando " .. f.name) end
+                attachCurrent(f)
+            end
+        end
+    end))
+end
+
+-- ================= Jogadores: teleportar, observar, seguir =================
+local selected, spectating, followTarget, followConn
+
+local function stopSpectate()
+    spectating = nil
+    getgenv().LanMenuSpectating = false
+    local hum = lp.Character and lp.Character:FindFirstChildOfClass("Humanoid")
+    if hum then workspace.CurrentCamera.CameraSubject = hum end
+end
+local function startSpectate(p)
+    local h = p.Character and p.Character:FindFirstChildOfClass("Humanoid")
+    if h then
+        spectating = p
+        getgenv().LanMenuSpectating = true
+        workspace.CurrentCamera.CameraSubject = h
+    end
+end
+local function stopFollow()
+    if followConn then followConn:Disconnect() followConn = nil end
+    followTarget = nil
+end
+local function startFollow(p)
+    stopFollow()
+    followTarget = p
+    followConn = RunService.Heartbeat:Connect(function()
+        local hum = lp.Character and lp.Character:FindFirstChildOfClass("Humanoid")
+        local tr = p.Character and p.Character:FindFirstChild("HumanoidRootPart")
+        if p.Parent ~= Players then stopFollow() return end
+        if hum and tr and hum.Health > 0 then hum:MoveTo(tr.Position) end
+    end)
+end
+local tpNotify = function(_) end
+local function teleportTo(p)
+    local char = lp.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    local pc = p.Character
+    local tr = pc and (pc:FindFirstChild("HumanoidRootPart") or pc.PrimaryPart)
+    if not root then tpNotify("sem corpo") return end
+    local dest
+    if tr then
+        dest = tr.CFrame * CFrame.new(0, 0, 3)
+    elseif pc then
+        local ok, piv = pcall(function() return pc:GetPivot() end)
+        if ok and piv then dest = piv * CFrame.new(0, 0, 3) end
+    end
+    if not dest then tpNotify("longe") return end
+
+    local function jump()
+        tpPending = true
+        root.AssemblyLinearVelocity = Vector3.zero
+        root.AssemblyAngularVelocity = Vector3.zero
+        if root.Anchored then root.Anchored = false end
+        char:PivotTo(dest)
+    end
+    jump()
+
+    -- reaplica por alguns frames caso o jogo puxe você de volta
+    local n, conn = 0, nil
+    conn = RunService.Heartbeat:Connect(function()
+        n += 1
+        if n > 8 or not root.Parent then conn:Disconnect() return end
+        if (root.Position - dest.Position).Magnitude > 10 then jump() end
+    end)
+    task.delay(0.6, function()
+        if not root.Parent then return end
+        tpNotify((root.Position - dest.Position).Magnitude > 30 and "bloqueado" or "ok")
+    end)
+end
+
+-- ================= Interface =================
+local BG, PANEL, CARD, SEL = Color3.fromRGB(14,8,24), Color3.fromRGB(18,10,30), Color3.fromRGB(26,16,42), Color3.fromRGB(70,40,120)
+local STROKE, TXT, DIM = Color3.fromRGB(90,55,150), Color3.fromRGB(228,218,245), Color3.fromRGB(150,130,185)
+local ON, OFF = Color3.fromRGB(140,80,230), Color3.fromRGB(45,35,65)
+
+local function new(class, props, parent)
+    local o = Instance.new(class)
+    for k, v in pairs(props) do o[k] = v end
+    o.Parent = parent
+    return o
+end
+local function corner(o, r) new("UICorner", {CornerRadius = UDim.new(0, r or 6)}, o) end
+local function stroke(o, c) new("UIStroke", {Color = c or STROKE, Thickness = 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border}, o) end
+local function listLayout(o, pad)
+    return new("UIListLayout", {Padding = UDim.new(0, pad or 4), SortOrder = Enum.SortOrder.LayoutOrder,
+        HorizontalAlignment = Enum.HorizontalAlignment.Center}, o)
+end
+
+local gui = new("ScreenGui", {Name = "LanMenu", ResetOnSpawn = false, IgnoreGuiInset = true, DisplayOrder = 9999,
+    ZIndexBehavior = Enum.ZIndexBehavior.Sibling},
+    lp:WaitForChild("PlayerGui"))
+
+local function makeDraggable(handle, target)
+    local dragging, startPt, startPos, moved = false, nil, nil, false
+    keep(handle.InputBegan:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+            dragging, moved, startPt, startPos = true, false, i.Position, target.Position
+        end
+    end))
+    keep(UIS.InputChanged:Connect(function(i)
+        if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+            local d = i.Position - startPt
+            if d.Magnitude > 6 then moved = true end
+            if moved then
+                target.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+            end
+        end
+    end))
+    keep(UIS.InputEnded:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end))
+    return function() return moved end
+end
+
+-- Botão K
+local vBtn = new("TextButton", {Size = UDim2.fromOffset(42, 42), Position = UDim2.new(0.5, -21, 0.5, -21),
+    BackgroundColor3 = Color3.fromRGB(26,16,42), Text = "K", TextColor3 = Color3.fromRGB(215,195,245),
+    Font = Enum.Font.GothamBold, TextSize = 20, AutoButtonColor = false, ZIndex = 10}, gui)
+corner(vBtn, 5) stroke(vBtn, Color3.fromRGB(130,75,210))
+local vMoved = makeDraggable(vBtn, vBtn)
+
+-- Janela
+local vp = workspace.CurrentCamera.ViewportSize
+local menuW, menuH = math.min(440, math.floor(vp.X * 0.7)), math.min(290, math.floor(vp.Y * 0.7))
+local menu = new("Frame", {Size = UDim2.fromOffset(menuW, menuH), AnchorPoint = Vector2.new(0.5, 0.5),
+    Position = UDim2.fromScale(0.5, 0.5), BackgroundColor3 = BG, BackgroundTransparency = 0.04,
+    BorderSizePixel = 0, Visible = false, ZIndex = 2}, gui)
+corner(menu, 8) stroke(menu)
+
+local titleBar = new("Frame", {Size = UDim2.new(1, 0, 0, 30), BackgroundColor3 = Color3.fromRGB(10,5,18), BorderSizePixel = 0}, menu)
+corner(titleBar, 8)
+new("TextLabel", {Size = UDim2.new(0.55, 0, 1, 0), Position = UDim2.new(0, 10, 0, 0), BackgroundTransparency = 1,
+    Text = "@" .. lp.Name, TextColor3 = Color3.fromRGB(180,150,230), Font = Enum.Font.GothamMedium, TextSize = 12,
+    TextXAlignment = Enum.TextXAlignment.Left}, titleBar)
+new("TextLabel", {Size = UDim2.new(0.4, 0, 1, 0), Position = UDim2.new(0.6, -10, 0, 0), BackgroundTransparency = 1,
+    Text = "Lan Menu 1.0", TextColor3 = Color3.fromRGB(140,105,200), Font = Enum.Font.GothamBold, TextSize = 12,
+    TextXAlignment = Enum.TextXAlignment.Right}, titleBar)
+new("Frame", {Size = UDim2.new(1, 0, 0, 1), Position = UDim2.new(0, 0, 1, -1), BackgroundColor3 = Color3.fromRGB(80,45,130), BorderSizePixel = 0}, titleBar)
+makeDraggable(titleBar, menu)
+
+local catBar = new("Frame", {Size = UDim2.new(0, 100, 1, -31), Position = UDim2.new(0, 0, 0, 31),
+    BackgroundColor3 = Color3.fromRGB(16,9,28), BorderSizePixel = 0}, menu)
+new("UIPadding", {PaddingTop = UDim.new(0, 6)}, catBar)
+listLayout(catBar, 4)
+new("Frame", {Size = UDim2.new(0, 1, 1, -31), Position = UDim2.new(0, 100, 0, 31),
+    BackgroundColor3 = Color3.fromRGB(80,45,130), BorderSizePixel = 0}, menu)
+
+local pageArea = new("Frame", {Size = UDim2.new(1, -108, 1, -38), Position = UDim2.new(0, 104, 0, 34),
+    BackgroundTransparency = 1, ClipsDescendants = true}, menu)
+
+vBtn.Activated:Connect(function()
+    if vMoved() then return end
+    menu.Visible = not menu.Visible
+end)
+
+-- PC: teclado (K abre/fecha)
+keep(UIS.InputBegan:Connect(function(i, gp)
+    if gp or UIS:GetFocusedTextBox() then return end
+    if i.KeyCode == Enum.KeyCode.K then
+        menu.Visible = not menu.Visible
+    end
+end))
+
+-- Páginas e categorias
+local pages, catButtons = {}, {}
+local function showPage(name)
+    for n, p in pairs(pages) do p.Visible = (n == name) end
+    for n, b in pairs(catButtons) do
+        b.BackgroundColor3 = (n == name) and Color3.fromRGB(65,38,110) or Color3.fromRGB(16,9,28)
+        b.TextColor3 = (n == name) and Color3.fromRGB(242,232,255) or Color3.fromRGB(150,130,185)
+    end
+end
+local function addCategory(name, order, scroll)
+    local b = new("TextButton", {Size = UDim2.new(1, -12, 0, 30), LayoutOrder = order, BackgroundColor3 = Color3.fromRGB(16,9,28),
+        Text = name, TextColor3 = Color3.fromRGB(150,130,185), Font = Enum.Font.GothamBold, TextSize = 12,
+        AutoButtonColor = false, BorderSizePixel = 0}, catBar)
+    corner(b, 5)
+    local page
+    if scroll then
+        page = new("ScrollingFrame", {Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, BorderSizePixel = 0,
+            ScrollBarThickness = 2, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y, Visible = false}, pageArea)
+        listLayout(page, 5)
+    else
+        page = new("Frame", {Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Visible = false}, pageArea)
+    end
+    pages[name], catButtons[name] = page, b
+    b.Activated:Connect(function() showPage(name) end)
+    return page
+end
+
+local function sectionLabel(parent, text)
+    new("TextLabel", {Size = UDim2.new(1, -8, 0, 16), BackgroundTransparency = 1, Text = text,
+        TextColor3 = Color3.fromRGB(140,110,190), Font = Enum.Font.GothamBold, TextSize = 10,
+        TextXAlignment = Enum.TextXAlignment.Left}, parent)
+end
+
+local function toggleRow(parent, f)
+    local row = new("Frame", {Size = UDim2.new(1, -8, 0, 36), BackgroundColor3 = CARD, BorderSizePixel = 0}, parent)
+    corner(row, 6) stroke(row, Color3.fromRGB(55,32,92))
+    new("TextLabel", {Size = UDim2.new(1, -70, 1, 0), Position = UDim2.new(0, 10, 0, 0), BackgroundTransparency = 1,
+        Text = f.name, TextColor3 = TXT, Font = Enum.Font.GothamMedium, TextSize = 13, TextXAlignment = Enum.TextXAlignment.Left}, row)
+    local sw = new("TextButton", {Size = UDim2.fromOffset(52, 22), Position = UDim2.new(1, -60, 0.5, -11),
+        Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = Color3.new(1,1,1), AutoButtonColor = false, BorderSizePixel = 0}, row)
+    corner(sw, 11)
+    local function refresh()
+        sw.Text = f.on and "ON" or "OFF"
+        sw.BackgroundColor3 = f.on and ON or OFF
+    end
+    refresh()
+    sw.Activated:Connect(function() setFeature(f, not f.on) refresh() end)
+end
+
+local function smallBtn(parent, text, size, pos, color)
+    local b = new("TextButton", {Size = size, Position = pos, BackgroundColor3 = color or Color3.fromRGB(55,32,92), Text = text,
+        TextColor3 = TXT, Font = Enum.Font.GothamBold, TextSize = 12, AutoButtonColor = true, BorderSizePixel = 0}, parent)
+    corner(b, 5)
+    return b
+end
+
+-- Diagnóstico: registro ao vivo, visível no hub, com cópia
+local diagLines, diagN = {}, 0
+local diagPanel, diagBox
+local diagChar = {}
+
+local function diagRender()
+    if diagBox and diagPanel and diagPanel.Visible then
+        diagBox.Text = table.concat(diagLines, "\n")
+    end
+end
+local function diagLog(t)
+    diagN += 1
+    table.insert(diagLines, string.format("%d [%.1f] %s", diagN, os.clock() % 10000, t))
+    if #diagLines > 500 then table.remove(diagLines, 1) end
+    diagRender()
+end
+
+getgenv().LanDiagLog = diagLog
+
+local function nameOf(i)
+    local ok, full = pcall(function() return i:GetFullName() end)
+    return ok and full or tostring(i)
+end
+
+local function isWatchedInst(i)
+    if FORCES[i.ClassName] or i.ClassName == "BodyGyro" then return true end
+    return i:IsA("Constraint") or i:IsA("Weld") or i:IsA("WeldConstraint") or i:IsA("ForceField") or i:IsA("ValueBase")
+end
+
+-- remotes recebidos do servidor (muitos jogos mandam o empurrão por aqui)
+local recentRemotes, remoteHooked = {}, {}
+local function brief(v)
+    local t = typeof(v)
+    if t == "number" or t == "string" or t == "boolean" or t == "Vector3" or t == "Instance" then
+        local s = tostring(v)
+        return t .. ":" .. (#s > 24 and s:sub(1, 24) or s)
+    end
+    return t
+end
+local function hookRemote(r)
+    if not r:IsA("RemoteEvent") or remoteHooked[r] then return end
+    remoteHooked[r] = true
+    keep(r.OnClientEvent:Connect(function(...)
+        local n = select("#", ...)
+        local a = {}
+        for k = 1, math.min(3, n) do a[k] = brief((select(k, ...))) end
+        table.insert(recentRemotes, { os.clock(), r.Name, table.concat(a, ",") })
+        if #recentRemotes > 40 then table.remove(recentRemotes, 1) end
+    end))
+end
+do
+    local RS = game:GetService("ReplicatedStorage")
+    for _, d in ipairs(RS:GetDescendants()) do hookRemote(d) end
+    keep(RS.DescendantAdded:Connect(hookRemote))
+end
+
+-- quem está perto, o que tem na mão, que remote chegou, quem manda na física
+local function diagWho(root)
+    for _, p in ipairs(Players:GetPlayers()) do
+        local r = p ~= lp and p.Character and p.Character:FindFirstChild("HumanoidRootPart")
+        if r then
+            local dist = (r.Position - root.Position).Magnitude
+            if dist < 40 then
+                local tools = {}
+                for _, t in ipairs(p.Character:GetChildren()) do
+                    if t:IsA("Tool") then table.insert(tools, t.Name) end
+                end
+                diagLog(string.format("perto: %s %.0f studs item=[%s]", p.Name, dist, table.concat(tools, ",")))
+            end
+        end
+    end
+    local now = os.clock()
+    for _, r in ipairs(recentRemotes) do
+        if now - r[1] < 0.6 then diagLog(string.format("remote: %s (%s) %.2fs antes", r[2], r[3], now - r[1])) end
+    end
+    if isnetworkowner then
+        local ok, own = pcall(isnetworkowner, root)
+        diagLog("fisica e sua (client manda)=" .. tostring(ok and own))
+    end
+end
+
+local function diagHookChar(char)
+    for _, c in ipairs(diagChar) do pcall(function() c:Disconnect() end) end
+    table.clear(diagChar)
+    local hum = char:WaitForChild("Humanoid", 10)
+    local root = char:WaitForChild("HumanoidRootPart", 10)
+    if not (hum and root) then return end
+    diagLog("== personagem novo ==")
+
+    local function attrHook(label, inst)
+        table.insert(diagChar, inst.AttributeChanged:Connect(function(n)
+            diagLog(label .. "." .. n .. " = " .. tostring(inst:GetAttribute(n)))
+        end))
+    end
+    attrHook("char", char) attrHook("hum", hum) attrHook("root", root)
+
+    table.insert(diagChar, char.DescendantAdded:Connect(function(d)
+        if isWatchedInst(d) then diagLog("+ " .. d.ClassName .. " " .. nameOf(d)) end
+    end))
+    table.insert(diagChar, char.DescendantRemoving:Connect(function(d)
+        if isWatchedInst(d) then diagLog("- " .. d.ClassName .. " " .. nameOf(d)) end
+    end))
+    table.insert(diagChar, hum.StateChanged:Connect(function(_, new)
+        diagLog("state -> " .. tostring(new))
+    end))
+    for _, prop in ipairs({"WalkSpeed", "PlatformStand", "Sit", "AutoRotate", "Health"}) do
+        table.insert(diagChar, hum:GetPropertyChangedSignal(prop):Connect(function()
+            diagLog("hum." .. prop .. " = " .. tostring(hum[prop]))
+        end))
+    end
+    table.insert(diagChar, root:GetPropertyChangedSignal("Anchored"):Connect(function()
+        diagLog("root.Anchored = " .. tostring(root.Anchored))
+    end))
+
+    -- ragdoll por juntas
+    local function jointHook(d)
+        if d:IsA("Motor6D") then
+            table.insert(diagChar, d:GetPropertyChangedSignal("Enabled"):Connect(function()
+                diagLog("Motor6D " .. d.Name .. " Enabled=" .. tostring(d.Enabled))
+            end))
+        end
+    end
+    for _, d in ipairs(char:GetDescendants()) do jointHook(d) end
+    table.insert(diagChar, char.DescendantAdded:Connect(jointHook))
+
+    -- animações de ação (stun, queda, golpe)
+    task.spawn(function()
+        local animator = hum:FindFirstChildOfClass("Animator") or hum:WaitForChild("Animator", 3)
+        if not animator then return end
+        table.insert(diagChar, animator.AnimationPlayed:Connect(function(tr)
+            if tr.Priority ~= Enum.AnimationPriority.Core then
+                diagLog(string.format("anim %s id=%s prio=%s", tr.Name,
+                    tostring(tr.Animation and tr.Animation.AnimationId), tostring(tr.Priority)))
+            end
+        end))
+    end)
+
+    -- picos de velocidade ou salto de posicao (impulso) e estado de "busy" do hub
+    local lastH, lastY, lastPos = 0, 0, root.Position
+    local lastBusy, acc, lastSpike = nil, 0, 0
+    table.insert(diagChar, RunService.Heartbeat:Connect(function(dt)
+        if not root.Parent then return end
+        local v = root.AssemblyLinearVelocity
+        local h = Vector3.new(v.X, 0, v.Z).Magnitude
+        local pos = root.Position
+        local jump = (pos - lastPos).Magnitude
+        local now = os.clock()
+        if (h - lastH > 20 or v.Y - lastY > 60 or jump > 8) and now - lastSpike > 0.3 then
+            lastSpike = now
+            diagLog(string.format("IMPULSO horiz %.0f->%.0f velY %.0f->%.0f salto %.1f studs", lastH, h, lastY, v.Y, jump))
+            diagWho(root)
+        end
+        lastH, lastY, lastPos = h, v.Y, pos
+        acc += dt
+        if acc < 0.25 then return end
+        acc = 0
+        local nowBusy = busy(char, hum) and true or false
+        if nowBusy ~= lastBusy then
+            diagLog("busy = " .. tostring(nowBusy) .. " (sentado=" .. tostring(hum.SeatPart ~= nil) .. ", item liberado=" .. tostring(allowedTool(char)) .. ")")
+            lastBusy = nowBusy
+        end
+    end))
+end
+
+local function diagSnapshot()
+    local char = lp.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    diagLog("---- ESTADO ----")
+    if not (char and hum and root) then diagLog("sem personagem") return end
+    diagLog(string.format("WalkSpeed=%s Jump=%s PlatformStand=%s Sit=%s State=%s", hum.WalkSpeed,
+        tostring(hum.UseJumpPower and hum.JumpPower or hum.JumpHeight), tostring(hum.PlatformStand),
+        tostring(hum.Sit), tostring(hum:GetState())))
+    diagLog("carpet=" .. tostring(lp:GetAttribute("MagicCarpetEquipped")) .. " busy=" .. tostring(busy(char, hum)))
+    local n = 0
+    for _, d in ipairs(char:GetDescendants()) do
+        if d:IsA("BasePart") and d.Anchored then n += 1 end
+        if isWatchedInst(d) and d:IsA("Constraint") == false and d.ClassName ~= "ForceField" and not d:IsA("ValueBase") and not d:IsA("Weld") and not d:IsA("WeldConstraint") then
+            diagLog("ativo: " .. d.ClassName .. " " .. nameOf(d))
+        end
+    end
+    diagLog("peças ancoradas: " .. n)
+    for _, t in ipairs(char:GetChildren()) do
+        if t:IsA("Tool") then diagLog("item equipado: " .. t.Name) end
+    end
+end
+
+local function diagCopy()
+    local text = table.concat(diagLines, "\n")
+    if setclipboard then
+        local ok = pcall(setclipboard, text)
+        return ok
+    end
+    return false
+end
+
+local function buildDiagPanel()
+    diagPanel = new("Frame", {
+        AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+        Size = UDim2.fromOffset(math.min(420, math.floor(workspace.CurrentCamera.ViewportSize.X * 0.9)), math.min(300, math.floor(workspace.CurrentCamera.ViewportSize.Y * 0.8))),
+        BackgroundColor3 = Color3.fromRGB(16, 10, 28), BorderSizePixel = 0, Visible = false, ZIndex = 20, Active = true,
+    }, gui)
+    corner(diagPanel, 8) stroke(diagPanel, Color3.fromRGB(100, 60, 165))
+    new("TextLabel", {Size = UDim2.new(1, -40, 0, 26), Position = UDim2.fromOffset(10, 0), BackgroundTransparency = 1,
+        Text = "Diagnóstico", TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = Color3.fromRGB(235,225,250),
+        Font = Enum.Font.GothamBold, TextSize = 13, ZIndex = 21}, diagPanel)
+    local x = new("TextButton", {Size = UDim2.fromOffset(24, 24), Position = UDim2.new(1, -28, 0, 1), BackgroundTransparency = 1,
+        Text = "x", TextColor3 = Color3.fromRGB(200,200,210), Font = Enum.Font.GothamBold, TextSize = 14, ZIndex = 21}, diagPanel)
+    x.Activated:Connect(function() diagPanel.Visible = false end)
+    local scroll = new("ScrollingFrame", {Size = UDim2.new(1, -16, 1, -86), Position = UDim2.fromOffset(8, 28),
+        BackgroundColor3 = Color3.fromRGB(22,14,36), BorderSizePixel = 0, ScrollBarThickness = 3,
+        CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.XY, ZIndex = 21}, diagPanel)
+    diagBox = new("TextBox", {Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1,
+        MultiLine = true, TextWrapped = true, ClearTextOnFocus = false, TextEditable = false, Text = "",
+        TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
+        TextColor3 = Color3.fromRGB(215,190,250), Font = Enum.Font.Code, TextSize = 11, ZIndex = 22}, scroll)
+    local function bar(text, px, col, cb)
+        local b = new("TextButton", {Size = UDim2.new(0.33, -8, 0, 30), Position = UDim2.new(px, 4, 1, -52),
+            BackgroundColor3 = col, Text = text, TextColor3 = Color3.new(1,1,1), Font = Enum.Font.GothamBold,
+            TextSize = 12, BorderSizePixel = 0, ZIndex = 21}, diagPanel)
+        corner(b, 5)
+        b.Activated:Connect(cb)
+        return b
+    end
+    local copyB = bar("Copiar tudo", 0, Color3.fromRGB(110,50,170), function()
+        if diagCopy() then diagLog("(copiado)") else diagLog("(clipboard indisponível: selecione o texto e copie)") end
+    end)
+    bar("Estado agora", 0.33, Color3.fromRGB(55,32,92), diagSnapshot)
+    bar("Limpar", 0.66, Color3.fromRGB(60,30,30), function() table.clear(diagLines) diagN = 0 diagRender() end)
+    return copyB
+end
+
+local function diagNow()
+    if not diagPanel then buildDiagPanel() end
+    diagPanel.Visible = true
+    diagRender()
+    diagSnapshot()
+end
+
+keep(lp.CharacterAdded:Connect(diagHookChar))
+if lp.Character then task.spawn(diagHookChar, lp.Character) end
+keep(lp.AttributeChanged:Connect(function(n)
+    diagLog("player." .. n .. " = " .. tostring(lp:GetAttribute(n)))
+end))
+
+-- ================= Lucky Blocks (do merged) =================
+local luckyOpt = { notify = false, autotp = false }
+local luckyFolder
+local luckyConns = {}
+local toastHolder
+
+local luckyPanel = new("Frame", {
+    AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+    Size = UDim2.fromOffset(240, 220), BackgroundColor3 = Color3.fromRGB(18, 10, 30),
+    BorderSizePixel = 0, Visible = false, Active = true, ZIndex = 5,
+}, gui)
+corner(luckyPanel, 8) stroke(luckyPanel, Color3.fromRGB(100, 60, 165))
+new("TextLabel", {
+    Size = UDim2.new(1, -40, 0, 28), Position = UDim2.fromOffset(10, 0), BackgroundTransparency = 1,
+    Text = "Lucky Blocks", TextXAlignment = Enum.TextXAlignment.Left,
+    TextColor3 = Color3.fromRGB(230, 230, 235), Font = Enum.Font.GothamBold, TextSize = 13,
+}, luckyPanel)
+local luckyClose = new("TextButton", {
+    Size = UDim2.fromOffset(24, 24), Position = UDim2.new(1, -28, 0, 2), BackgroundTransparency = 1,
+    Text = "x", TextColor3 = Color3.fromRGB(200, 200, 210), Font = Enum.Font.GothamBold,
+    TextSize = 14, BorderSizePixel = 0,
+}, luckyPanel)
+luckyClose.Activated:Connect(function() luckyPanel.Visible = false end)
+local luckyStatus = new("TextLabel", {
+    Size = UDim2.new(1, -16, 0, 18), Position = UDim2.fromOffset(8, 28), BackgroundTransparency = 1,
+    Text = "Procurando...", TextXAlignment = Enum.TextXAlignment.Left,
+    TextColor3 = Color3.fromRGB(110, 110, 120), Font = Enum.Font.Gotham, TextSize = 11,
+}, luckyPanel)
+local luckyList = new("ScrollingFrame", {
+    Size = UDim2.new(1, -16, 1, -54), Position = UDim2.fromOffset(8, 48), BackgroundTransparency = 1,
+    BorderSizePixel = 0, ScrollBarThickness = 3, CanvasSize = UDim2.new(),
+    AutomaticCanvasSize = Enum.AutomaticSize.Y,
+}, luckyPanel)
+new("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, luckyList)
+
+local function rootOf()
+    local c = lp.Character
+    return c and c:FindFirstChild("HumanoidRootPart")
+end
+
+local function luckyTarget(o)
+    if not o then return nil end
+    if o:IsA("Model") then return o.PrimaryPart or o:FindFirstChildWhichIsA("BasePart", true) end
+    if o:IsA("BasePart") then return o end
+    return nil
+end
+
+local function luckyTP(o)
+    local t = luckyTarget(o)
+    if not t or not t.Parent then return false end
+    local c = lp.Character
+    if not c or not rootOf() then return false end
+    tpPending = true -- o Anti Knockback não desfaz esse teleporte
+    c:PivotTo(t.CFrame + Vector3.new(0, 2, 0))
+    return true
+end
+
+local function refreshLucky()
+    for _, c in ipairs(luckyList:GetChildren()) do
+        if c:IsA("TextButton") then c:Destroy() end
+    end
+    local blocks = luckyFolder and luckyFolder:GetChildren() or {}
+    if #blocks == 0 then
+        luckyStatus.Text = "LuckyBlocks vazio ou ja coletado."
+        return
+    end
+    table.sort(blocks, function(a, b) return a.Name:lower() < b.Name:lower() end)
+    luckyStatus.Text = tostring(#blocks) .. " LuckyBlock(s) ativo(s)"
+    for i, o in ipairs(blocks) do
+        local valid = luckyTarget(o) ~= nil
+        local b = new("TextButton", {
+            Name = o.Name, LayoutOrder = i, Size = UDim2.new(1, 0, 0, 30),
+            BackgroundColor3 = valid and Color3.fromRGB(48, 26, 85) or Color3.fromRGB(28, 28, 28),
+            Text = valid and ("TP  •  " .. o.Name) or (o.Name .. "  •  sem PrimaryPart"),
+            TextColor3 = valid and Color3.fromRGB(205, 160, 255) or Color3.fromRGB(120, 120, 120),
+            Font = Enum.Font.GothamBold, TextSize = 12, AutoButtonColor = false, BorderSizePixel = 0,
+        }, luckyList)
+        corner(b, 4)
+        b.Activated:Connect(function()
+            if not luckyTP(o) then b.Text = "bloco sumiu" end
+        end)
+    end
+end
+
+local function luckyToast(o)
+    if not (toastHolder and toastHolder.Parent) then
+        toastHolder = new("Frame", {
+            Name = "LuckyToasts", Size = UDim2.fromOffset(270, 400), Position = UDim2.new(1, -16, 1, -90),
+            AnchorPoint = Vector2.new(1, 1), BackgroundTransparency = 1, ZIndex = 150,
+        }, gui)
+        new("UIListLayout", {
+            Padding = UDim.new(0, 6), VerticalAlignment = Enum.VerticalAlignment.Bottom,
+            SortOrder = Enum.SortOrder.LayoutOrder,
+        }, toastHolder)
+    end
+    local card = new("Frame", {
+        Size = UDim2.new(1, 0, 0, 52), BackgroundColor3 = Color3.fromRGB(18, 10, 30),
+        LayoutOrder = math.floor(os.clock() * 100), ZIndex = 151,
+    }, toastHolder)
+    corner(card, 8)
+    new("UIStroke", { Color = Color3.fromRGB(170, 100, 255), Thickness = 1.5 }, card)
+    new("TextLabel", {
+        Size = UDim2.new(1, -86, 1, -8), Position = UDim2.fromOffset(10, 4), BackgroundTransparency = 1,
+        Text = "LuckyBlock spawnou!\n" .. o.Name, TextColor3 = Color3.fromRGB(228, 205, 255),
+        TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left,
+        Font = Enum.Font.GothamBold, TextSize = 13, ZIndex = 152,
+    }, card)
+    local tp = new("TextButton", {
+        Size = UDim2.fromOffset(66, 34), Position = UDim2.new(1, -74, 0.5, -17),
+        BackgroundColor3 = Color3.fromRGB(135, 65, 215), Text = "TP", TextColor3 = Color3.new(1, 1, 1),
+        Font = Enum.Font.GothamBlack, TextSize = 15, BorderSizePixel = 0, ZIndex = 153,
+    }, card)
+    corner(tp, 6)
+    tp.Activated:Connect(function()
+        if luckyTP(o) then
+            tp.Text = "OK!"
+            tp.BackgroundColor3 = Color3.fromRGB(40, 120, 60)
+        else
+            tp.Text = "foi"
+            tp.BackgroundColor3 = Color3.fromRGB(60, 30, 30)
+        end
+    end)
+    task.delay(10, function()
+        if card.Parent then card:Destroy() end
+    end)
+end
+
+local function luckyDisconnect()
+    for _, c in ipairs(luckyConns) do pcall(function() c:Disconnect() end) end
+    table.clear(luckyConns)
+end
+
+local function luckyWatch()
+    local folder = workspace:FindFirstChild("LuckyBlocksActive")
+    if folder == luckyFolder then return end
+    luckyDisconnect()
+    luckyFolder = folder
+    if folder then
+        table.insert(luckyConns, folder.ChildAdded:Connect(function(o)
+            if luckyOpt.notify then luckyToast(o) end
+            if luckyOpt.autotp then
+                task.delay(0.25, function() -- espera o PrimaryPart existir
+                    if luckyOpt.autotp and o.Parent then luckyTP(o) end
+                end)
+            end
+            task.defer(function()
+                if luckyPanel.Visible then refreshLucky() end
+            end)
+        end))
+        table.insert(luckyConns, folder.ChildRemoved:Connect(function()
+            task.defer(function()
+                if luckyPanel.Visible then refreshLucky() end
+            end)
+        end))
+    end
+    if luckyPanel.Visible then refreshLucky() end
+end
+luckyWatch()
+keep(workspace.ChildAdded:Connect(function(c)
+    if c.Name == "LuckyBlocksActive" then task.defer(luckyWatch) end
+end))
+keep(workspace.ChildRemoved:Connect(function(c)
+    if c == luckyFolder then task.defer(luckyWatch) end
+end))
+
+-- Categoria: Proteção
+local pProt = addCategory("Proteção", 1, true)
+sectionLabel(pProt, "PROTECTION")
+toggleRow(pProt, knock)
+toggleRow(pProt, rag)
+toggleRow(pProt, hyper)
+toggleRow(pProt, afk)
+local diagB = smallBtn(pProt, "Diagnóstico (copiar)", UDim2.new(1, -8, 0, 32), UDim2.new(), Color3.fromRGB(55,32,92))
+diagB.Activated:Connect(diagNow)
+
+-- ESP de jogadores: icone + nome sobre a cabeca, toque no icone = teleportar
+local espGui
+local espItems, espConns = {}, {}
+local function espStop()
+    for _, c in ipairs(espConns) do pcall(function() c:Disconnect() end) end
+    table.clear(espConns)
+    for _, it in pairs(espItems) do pcall(function() it.root:Destroy() end) end
+    table.clear(espItems)
+    if espGui then pcall(function() espGui:Destroy() end) espGui = nil end
+end
+local function espAdd(p)
+    if p == lp or espItems[p] or not espGui then return end
+    local root = new("Frame", {Size = UDim2.fromOffset(96, 76), AnchorPoint = Vector2.new(0.5, 1),
+        BackgroundTransparency = 1, Visible = false}, espGui)
+    local icon = new("ImageButton", {Size = UDim2.fromOffset(44, 44), Position = UDim2.new(0.5, -22, 0, 0),
+        BackgroundColor3 = CARD, AutoButtonColor = true, BorderSizePixel = 0,
+        Image = "rbxthumb://type=AvatarHeadShot&id=" .. p.UserId .. "&w=150&h=150"}, root)
+    corner(icon, 22)
+    new("UIStroke", {Color = Color3.fromRGB(170, 100, 255), Thickness = 2}, icon)
+    new("TextLabel", {Size = UDim2.new(1, 0, 0, 14), Position = UDim2.fromOffset(0, 46), BackgroundTransparency = 1,
+        Text = p.DisplayName, TextColor3 = Color3.new(1, 1, 1), TextStrokeTransparency = 0.3,
+        Font = Enum.Font.GothamBold, TextSize = 12, TextTruncate = Enum.TextTruncate.AtEnd}, root)
+    local sub = new("TextLabel", {Size = UDim2.new(1, 0, 0, 12), Position = UDim2.fromOffset(0, 60), BackgroundTransparency = 1,
+        Text = "@" .. p.Name, TextColor3 = Color3.fromRGB(205, 190, 235), TextStrokeTransparency = 0.4,
+        Font = Enum.Font.Gotham, TextSize = 10, TextTruncate = Enum.TextTruncate.AtEnd}, root)
+    icon.Activated:Connect(function() teleportTo(p) end)
+    espItems[p] = { root = root, sub = sub }
+end
+local function espStep()
+    local cam = workspace.CurrentCamera
+    if not cam then return end
+    local my = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
+    for p, it in pairs(espItems) do
+        local c = p.Parent == Players and p.Character
+        local head = c and (c:FindFirstChild("Head") or c:FindFirstChild("HumanoidRootPart"))
+        local shown = false
+        if head then
+            local pos, onScreen = cam:WorldToViewportPoint(head.Position + Vector3.new(0, 2.2, 0))
+            if onScreen and pos.Z > 0 then
+                shown = true
+                it.root.Position = UDim2.fromOffset(pos.X, pos.Y)
+                it.sub.Text = my and string.format("@%s  %dm", p.Name, math.floor((head.Position - my.Position).Magnitude)) or ("@" .. p.Name)
+            end
+        end
+        it.root.Visible = shown
+    end
+end
+local function espStart()
+    espStop()
+    espGui = new("ScreenGui", {Name = "LanESP", ResetOnSpawn = false, IgnoreGuiInset = true, DisplayOrder = 9998},
+        lp:WaitForChild("PlayerGui"))
+    for _, p in ipairs(Players:GetPlayers()) do espAdd(p) end
+    table.insert(espConns, Players.PlayerAdded:Connect(espAdd))
+    table.insert(espConns, Players.PlayerRemoving:Connect(function(p)
+        local it = espItems[p]
+        if it then pcall(function() it.root:Destroy() end) espItems[p] = nil end
+    end))
+    table.insert(espConns, RunService.RenderStepped:Connect(espStep))
+end
+
+-- Categoria: Jogadores
+local pPl = addCategory("Jogadores", 3, true)
+sectionLabel(pPl, "JOGADORES")
+local plStatus = new("TextLabel", {Size = UDim2.new(1, -8, 0, 16), LayoutOrder = 1, BackgroundTransparency = 1,
+    Text = "Selecione um jogador", TextColor3 = DIM, Font = Enum.Font.Gotham, TextSize = 11,
+    TextXAlignment = Enum.TextXAlignment.Left}, pPl)
+tpNotify = function(t) plStatus.Text = t end
+
+local actRow = new("Frame", {Size = UDim2.new(1, -8, 0, 32), LayoutOrder = 2, BackgroundTransparency = 1}, pPl)
+local function actBtn(text, px, cb)
+    local b = smallBtn(actRow, text, UDim2.new(0.333, -4, 1, 0), UDim2.new(px, 2, 0, 0), Color3.fromRGB(95,48,165))
+    b.Activated:Connect(function()
+        if not (selected and selected.Parent == Players) then plStatus.Text = "Selecione um jogador" return end
+        cb(selected)
+    end)
+end
+actBtn("Teleportar", 0, function(p) teleportTo(p) end)
+actBtn("Observar", 0.333, function(p)
+    if spectating == p then stopSpectate() plStatus.Text = "Observação parada"
+    else startSpectate(p) plStatus.Text = spectating and ("Observando " .. p.Name) or "sem personagem" end
+end)
+actBtn("Seguir", 0.666, function(p)
+    if followTarget == p then stopFollow() plStatus.Text = "Seguir parado"
+    else startFollow(p) plStatus.Text = "Seguindo " .. p.Name end
+end)
+
+local espRow = new("Frame", {Size = UDim2.new(1, -8, 0, 36), LayoutOrder = 3, BackgroundColor3 = CARD, BorderSizePixel = 0}, pPl)
+corner(espRow, 6) stroke(espRow, Color3.fromRGB(55,32,92))
+new("TextLabel", {Size = UDim2.new(1, -70, 1, 0), Position = UDim2.new(0, 10, 0, 0), BackgroundTransparency = 1,
+    Text = "ESP Jogadores", TextColor3 = TXT, Font = Enum.Font.GothamMedium, TextSize = 13,
+    TextXAlignment = Enum.TextXAlignment.Left}, espRow)
+local espSw = new("TextButton", {Size = UDim2.fromOffset(52, 22), Position = UDim2.new(1, -60, 0.5, -11),
+    Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = Color3.new(1,1,1), AutoButtonColor = false, BorderSizePixel = 0}, espRow)
+corner(espSw, 11)
+local espOn = false
+local function espRefresh()
+    espSw.Text = espOn and "ON" or "OFF"
+    espSw.BackgroundColor3 = espOn and ON or OFF
+end
+espRefresh()
+espSw.Activated:Connect(function()
+    espOn = not espOn
+    if espOn then espStart() plStatus.Text = "Toque no ícone pra teleportar" else espStop() end
+    espRefresh()
+end)
+
+local function refreshPlayers()
+    for _, c in ipairs(pPl:GetChildren()) do
+        if c:IsA("TextButton") and c:GetAttribute("plr") then c:Destroy() end
+    end
+    local list = {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= lp then table.insert(list, p) end
+    end
+    table.sort(list, function(a, b) return a.Name:lower() < b.Name:lower() end)
+    for i, p in ipairs(list) do
+        local b = new("TextButton", {Size = UDim2.new(1, -8, 0, 28), LayoutOrder = 10 + i,
+            BackgroundColor3 = (selected == p) and SEL or CARD, Text = p.DisplayName .. " (@" .. p.Name .. ")",
+            TextColor3 = TXT, Font = Enum.Font.GothamMedium, TextSize = 12, AutoButtonColor = false, BorderSizePixel = 0}, pPl)
+        b:SetAttribute("plr", true)
+        corner(b, 5)
+        b.Activated:Connect(function()
+            selected = p
+            plStatus.Text = "Selecionado: " .. p.Name
+            refreshPlayers()
+        end)
+    end
+end
+refreshPlayers()
+keep(Players.PlayerAdded:Connect(function() task.defer(refreshPlayers) end))
+keep(Players.PlayerRemoving:Connect(function(p)
+    if selected == p then selected = nil end
+    if spectating == p then stopSpectate() end
+    if followTarget == p then stopFollow() end
+    task.defer(refreshPlayers)
+end))
+
+-- Categoria: Lucky
+local pLucky = addCategory("Lucky", 5, true)
+sectionLabel(pLucky, "LUCKY BLOCKS")
+local function optRow(parent, label, get, set)
+    local row = new("Frame", {Size = UDim2.new(1, -8, 0, 36), BackgroundColor3 = CARD, BorderSizePixel = 0}, parent)
+    corner(row, 6) stroke(row, Color3.fromRGB(55,32,92))
+    new("TextLabel", {Size = UDim2.new(1, -70, 1, 0), Position = UDim2.new(0, 10, 0, 0), BackgroundTransparency = 1,
+        Text = label, TextColor3 = TXT, Font = Enum.Font.GothamMedium, TextSize = 13, TextXAlignment = Enum.TextXAlignment.Left}, row)
+    local sw = new("TextButton", {Size = UDim2.fromOffset(52, 22), Position = UDim2.new(1, -60, 0.5, -11),
+        Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = Color3.new(1,1,1), AutoButtonColor = false, BorderSizePixel = 0}, row)
+    corner(sw, 11)
+    local function refresh()
+        sw.Text = get() and "ON" or "OFF"
+        sw.BackgroundColor3 = get() and ON or OFF
+    end
+    refresh()
+    sw.Activated:Connect(function() set(not get()) refresh() end)
+end
+optRow(pLucky, "Aviso Lucky", function() return luckyOpt.notify end, function(v) luckyOpt.notify = v end)
+optRow(pLucky, "Auto TP Lucky", function() return luckyOpt.autotp end, function(v) luckyOpt.autotp = v end)
+local listB = smallBtn(pLucky, "Lista Lucky", UDim2.new(1, -8, 0, 32), UDim2.new(), Color3.fromRGB(95,48,165))
+listB.Activated:Connect(function()
+    luckyPanel.Visible = not luckyPanel.Visible
+    if luckyPanel.Visible then refreshLucky() end
+end)
+local nearB = smallBtn(pLucky, "TP no Lucky mais perto", UDim2.new(1, -8, 0, 32), UDim2.new(), Color3.fromRGB(135,65,215))
+nearB.Activated:Connect(function()
+    local folder = workspace:FindFirstChild("LuckyBlocksActive")
+    local r = rootOf()
+    if not folder or not r then nearB.Text = "sem blocos" task.delay(1.5, function() nearB.Text = "TP no Lucky mais perto" end) return end
+    local best, bestD
+    for _, o in ipairs(folder:GetChildren()) do
+        local part = luckyTarget(o)
+        if part then
+            local d = (part.Position - r.Position).Magnitude
+            if not bestD or d < bestD then best, bestD = o, d end
+        end
+    end
+    local ok = best and luckyTP(best)
+    nearB.Text = ok and "OK!" or "sem blocos"
+    task.delay(1.5, function() nearB.Text = "TP no Lucky mais perto" end)
+end)
+
+showPage("Lucky")
+
+-- ================= Limpeza =================
+local function cleanup()
+    stopSpectate()
+    stopFollow()
+    pcall(espStop)
+    for _, f in ipairs(features) do
+        f.on = false
+        stopConns(f)
+        if f.detach then pcall(f.detach, f.hum) end
+    end
+    luckyDisconnect()
+    for _, c in ipairs(diagChar) do pcall(function() c:Disconnect() end) end
+    if toastHolder then pcall(function() toastHolder:Destroy() end) end
+    getgenv().LanMenuFlying = false
+    for _, c in ipairs(hubConns) do pcall(function() c:Disconnect() end) end
+    gui:Destroy()
+end
+getgenv().LanMenuCleanup = cleanup
+end, function(e) return debug.traceback(tostring(e), 2) end)
+
+if not __ok then
+    warn("[LanMenu] erro: " .. tostring(__err))
+    pcall(function()
+        if setclipboard then setclipboard(tostring(__err)) end
+        local pg = game:GetService("Players").LocalPlayer:WaitForChild("PlayerGui")
+        local g = Instance.new("ScreenGui")
+        g.Name = "LanMenuErro" g.ResetOnSpawn = false g.DisplayOrder = 10000 g.IgnoreGuiInset = true
+        local box = Instance.new("TextBox")
+        box.Size = UDim2.new(0.9, 0, 0.5, 0) box.Position = UDim2.new(0.05, 0, 0.1, 0)
+        box.BackgroundColor3 = Color3.fromRGB(30, 10, 10) box.TextColor3 = Color3.new(1, 1, 1)
+        box.TextWrapped = true box.TextSize = 13 box.Font = Enum.Font.Code
+        box.TextXAlignment = Enum.TextXAlignment.Left box.TextYAlignment = Enum.TextYAlignment.Top
+        box.ClearTextOnFocus = false box.TextEditable = false box.MultiLine = true
+        box.Text = "LanMenu erro (copiado):\n" .. tostring(__err)
+        box.Parent = g
+        g.Parent = pg
+    end)
+end
+# LanMenu
